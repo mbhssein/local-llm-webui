@@ -1,0 +1,7 @@
+.env
+.venv/
+.venv-glm/
+.state/
+backups/
+*.log
+.DS_Store

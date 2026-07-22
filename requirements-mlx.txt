@@ -1,0 +1,7 @@
+# Known-good versions reconstructed from the original local installation.
+mlx-textgen==0.2.1
+mlx==0.29.1
+mlx-lm==0.28.0
+mlx-vlm==0.3.3
+sentencepiece==0.2.1
+transformers==4.56.2

@@ -1,0 +1,566 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENV_FILE="$ROOT_DIR/.env"
+STATE_DIR="$ROOT_DIR/.state"
+PID_FILE="$STATE_DIR/mlx-textgen.pid"
+MLX_LOG="$STATE_DIR/mlx-textgen.log"
+RENDERED_CONFIG="$STATE_DIR/model_config.yaml"
+VENV_DIR="$ROOT_DIR/.venv"
+GLM_PID_FILE="$STATE_DIR/glm-server.pid"
+GLM_LOG="$STATE_DIR/glm-server.log"
+GLM_CACHE_DIR="$STATE_DIR/glm-hf-cache"
+GLM_VENV_DIR="$ROOT_DIR/.venv-glm"
+LEGACY_LAUNCHD_LABEL="local.mlx-webui.textgen"
+
+info() { printf '==> %s\n' "$*"; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+load_env() {
+  [[ -f "$ENV_FILE" ]] || die "Missing .env. Run: ./bin/stack setup"
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+  : "${WEBUI_PORT:=3000}"
+  : "${MLX_PORT:=8090}"
+  : "${GLM_PORT:=8091}"
+  : "${MLX_MODELS_DIR:=/Volumes/Expansion/mlx_models}"
+  : "${GLM_MODEL_PATH:=/Volumes/Expansion/HFCache/models--mlx-community--GLM-5.2-4bit/snapshots/6832ff4c65e23ed5737d244de196d5a6024fe55b}"
+  : "${OPEN_WEBUI_VOLUME:=open-webui}"
+  : "${MLX_TEXTGEN_VERSION:=0.2.1}"
+  [[ "$WEBUI_PORT" =~ ^[0-9]+$ ]] || die "WEBUI_PORT must be numeric"
+  [[ "$MLX_PORT" =~ ^[0-9]+$ ]] || die "MLX_PORT must be numeric"
+  [[ "$GLM_PORT" =~ ^[0-9]+$ ]] || die "GLM_PORT must be numeric"
+  [[ -n "${MLX_API_KEY:-}" && "$MLX_API_KEY" != replace-me ]] || die "MLX_API_KEY is not configured"
+  [[ -n "${WEBUI_SECRET_KEY:-}" && "$WEBUI_SECRET_KEY" != replace-me ]] || die "WEBUI_SECRET_KEY is not configured"
+}
+
+write_env() {
+  local mlx_key webui_key
+  mkdir -p "$STATE_DIR"
+  if [[ -f "$ENV_FILE" ]]; then
+    info ".env already exists; leaving it unchanged"
+    return
+  fi
+  require_command openssl
+  mlx_key="$(openssl rand -hex 32)"
+  webui_key="$(openssl rand -hex 32)"
+  umask 077
+  {
+    printf 'WEBUI_PORT=3000\n'
+    printf 'MLX_PORT=8090\n'
+    printf 'GLM_PORT=8091\n'
+    printf 'MLX_MODELS_DIR=/Volumes/Expansion/mlx_models\n'
+    printf 'GLM_MODEL_PATH=/Volumes/Expansion/HFCache/models--mlx-community--GLM-5.2-4bit/snapshots/6832ff4c65e23ed5737d244de196d5a6024fe55b\n'
+    printf 'OPEN_WEBUI_VOLUME=open-webui\n'
+    printf 'MLX_TEXTGEN_VERSION=0.2.1\n'
+    printf 'MLX_API_KEY=%s\n' "$mlx_key"
+    printf 'WEBUI_SECRET_KEY=%s\n' "$webui_key"
+  } > "$ENV_FILE"
+  info "Created $ENV_FILE with private, persistent secrets"
+}
+
+install_mlx() {
+  local installed=''
+  require_command uv
+  export UV_CACHE_DIR="$STATE_DIR/uv-cache"
+  mkdir -p "$UV_CACHE_DIR"
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    info "Creating isolated Python 3.11 environment"
+    uv venv --relocatable --python 3.11 "$VENV_DIR"
+  fi
+  if [[ -x "$VENV_DIR/bin/mlx_textgen" ]]; then
+    installed="$($VENV_DIR/bin/python -c 'from importlib.metadata import version; [version(p) for p in ("mlx-metal", "fastapi", "PyYAML")]; print(version("mlx-textgen"))' 2>/dev/null || true)"
+  fi
+  if [[ "$installed" == "$MLX_TEXTGEN_VERSION" ]]; then
+    info "Verifying the locked MLX Textgen $installed environment"
+    if uv pip check --python "$VENV_DIR/bin/python" >/dev/null; then
+      return
+    fi
+  else
+    info "Installing the locked MLX server environment"
+  fi
+  uv pip sync --python "$VENV_DIR/bin/python" "$ROOT_DIR/requirements-mlx.lock"
+}
+
+install_glm() {
+  local installed=''
+  require_command uv
+  export UV_CACHE_DIR="$STATE_DIR/uv-cache"
+  mkdir -p "$UV_CACHE_DIR"
+  if [[ ! -x "$GLM_VENV_DIR/bin/python" ]]; then
+    info "Creating isolated Python 3.11 environment for GLM"
+    uv venv --relocatable --python 3.11 "$GLM_VENV_DIR"
+  fi
+  if [[ -x "$GLM_VENV_DIR/bin/mlx_lm.server" ]]; then
+    installed="$($GLM_VENV_DIR/bin/python -c 'from importlib.metadata import version; print(version("mlx-lm"))' 2>/dev/null || true)"
+  fi
+  if [[ "$installed" == 0.31.3 ]]; then
+    info "Verifying the locked GLM runtime $installed"
+    if uv pip check --python "$GLM_VENV_DIR/bin/python" >/dev/null; then
+      return
+    fi
+  else
+    info "Installing the locked GLM runtime"
+  fi
+  uv pip sync --python "$GLM_VENV_DIR/bin/python" "$ROOT_DIR/requirements-glm.lock"
+}
+
+prepare_glm_cache() {
+  local commit source_repo cache_repo
+  commit="${GLM_MODEL_PATH##*/}"
+  source_repo="$(dirname "$(dirname "$GLM_MODEL_PATH")")"
+  cache_repo="$GLM_CACHE_DIR/models--mlx-community--GLM-5.2-4bit"
+  mkdir -p "$cache_repo/refs" "$cache_repo/snapshots"
+  printf '%s' "$commit" > "$cache_repo/refs/main"
+  ln -sfn "$source_repo/blobs" "$cache_repo/blobs"
+  ln -sfn "$GLM_MODEL_PATH" "$cache_repo/snapshots/$commit"
+}
+
+glm_model_complete() {
+  local count
+  [[ -f "$GLM_MODEL_PATH/config.json" ]] || return 1
+  [[ -f "$GLM_MODEL_PATH/model.safetensors.index.json" ]] || return 1
+  [[ -f "$GLM_MODEL_PATH/tokenizer_config.json" ]] || return 1
+  count="$(find "$GLM_MODEL_PATH" -maxdepth 1 -name 'model-*-of-00091.safetensors' 2>/dev/null | wc -l | tr -d ' ')"
+  [[ "$count" == 91 ]]
+}
+
+render_config() {
+  mkdir -p "$STATE_DIR"
+  [[ "$MLX_MODELS_DIR" != *$'\n'* ]] || die "MLX_MODELS_DIR cannot contain newlines"
+  [[ "$MLX_MODELS_DIR" != *'|'* ]] || die "MLX_MODELS_DIR cannot contain |"
+  umask 077
+  sed \
+    -e "s|__MODELS_DIR__|$MLX_MODELS_DIR|g" \
+    -e "s|__MLX_PORT__|$MLX_PORT|g" \
+    -e "s|__MLX_API_KEY__|$MLX_API_KEY|g" \
+    "$ROOT_DIR/config/model_config.yaml.template" > "$RENDERED_CONFIG"
+}
+
+check_platform() {
+  [[ "$(uname -s)" == Darwin ]] || die "MLX requires macOS"
+  [[ "$(uname -m)" == arm64 ]] || die "MLX requires Apple Silicon (arm64)"
+}
+
+check_models() {
+  local model missing=0
+  for model in DeepSeek-V3.1-Terminus-4bit gpt-oss Mistral-7B-Instruct-v0.3-4bit; do
+    if [[ ! -f "$MLX_MODELS_DIR/$model/config.json" ]]; then
+      warn "Missing model: $MLX_MODELS_DIR/$model"
+      missing=1
+    fi
+  done
+  (( missing == 0 )) || die "Attach the Expansion volume or update MLX_MODELS_DIR in .env"
+  if ! glm_model_complete; then
+    warn "GLM is incomplete and will remain hidden; run ./bin/stack download-glm to resume it"
+  fi
+}
+
+docker_ready() {
+  docker info >/dev/null 2>&1
+}
+
+ensure_docker() {
+  require_command docker
+  if docker_ready; then return; fi
+  if [[ "$(uname -s)" == Darwin ]] && [[ -d /Applications/Docker.app ]]; then
+    info "Starting Docker Desktop"
+    open -ga Docker
+    for _ in {1..60}; do
+      docker_ready && return
+      sleep 2
+    done
+  fi
+  die "Docker is not running. Start Docker Desktop and try again."
+}
+
+mlx_healthy() {
+  curl --silent --fail --max-time 3 \
+    -H "Authorization: Bearer $MLX_API_KEY" \
+    "http://127.0.0.1:$MLX_PORT/v1/models" >/dev/null
+}
+
+glm_healthy() {
+  [[ -x "$GLM_VENV_DIR/bin/python" ]] || return 1
+  curl --silent --fail --max-time 5 "http://127.0.0.1:$GLM_PORT/v1/models" | \
+    grep -q 'mlx-community/GLM-5.2-4bit'
+}
+
+ollama_healthy() {
+  curl --silent --fail --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null
+}
+
+ensure_ollama() {
+  if ollama_healthy; then
+    info "Ollama API is already healthy"
+    return
+  fi
+  if [[ -d /Applications/Ollama.app ]]; then
+    info "Starting Ollama for the local Qwen models"
+    open -ga Ollama
+    for _ in {1..45}; do
+      ollama_healthy && { info "Ollama API is ready"; return; }
+      sleep 2
+    done
+  fi
+  die "Ollama did not become ready. Open Ollama.app and try again."
+}
+
+pid_is_ours() {
+  [[ -f "$PID_FILE" ]] || return 1
+  local pid
+  pid="$(cat "$PID_FILE")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  ps -p "$pid" -o command= 2>/dev/null | grep -q 'mlx_textgen.*serve'
+}
+
+glm_pid_is_ours() {
+  [[ -f "$GLM_PID_FILE" ]] || return 1
+  local pid
+  pid="$(cat "$GLM_PID_FILE")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  ps -p "$pid" -o command= 2>/dev/null | grep -q 'mlx_lm.server'
+}
+
+start_mlx() {
+  if mlx_healthy; then
+    info "MLX API is already healthy on port $MLX_PORT"
+    return
+  fi
+  if lsof -nP -iTCP:"$MLX_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    die "Port $MLX_PORT is occupied by another process"
+  fi
+  if launchctl print "gui/$(id -u)/$LEGACY_LAUNCHD_LABEL" >/dev/null 2>&1; then
+    launchctl remove "$LEGACY_LAUNCHD_LABEL" 2>/dev/null || true
+  fi
+  render_config
+  : > "$MLX_LOG"
+  rm -f "$PID_FILE"
+  info "Starting the detached host-native MLX server (log: $MLX_LOG)"
+  "$VENV_DIR/bin/python" "$ROOT_DIR/bin/daemonize.py" "$PID_FILE" "$MLX_LOG" \
+    "$VENV_DIR/bin/mlx_textgen" serve --config-file "$RENDERED_CONFIG"
+  for _ in {1..60}; do
+    mlx_healthy && { info "MLX API is ready"; return; }
+    if [[ -f "$PID_FILE" ]] && ! pid_is_ours; then
+      tail -40 "$MLX_LOG" >&2 || true
+      die "MLX server exited during startup"
+    fi
+    sleep 2
+  done
+  tail -40 "$MLX_LOG" >&2 || true
+  die "MLX API did not become ready within 120 seconds"
+}
+
+stop_mlx() {
+  if ! pid_is_ours; then
+    rm -f "$PID_FILE"
+    info "No managed MLX server is running"
+    return
+  fi
+  local pid
+  pid="$(cat "$PID_FILE")"
+  info "Stopping MLX server (PID $pid)"
+  kill "$pid"
+  for _ in {1..20}; do
+    kill -0 "$pid" 2>/dev/null || { rm -f "$PID_FILE"; return; }
+    sleep 0.25
+  done
+  warn "MLX server did not stop gracefully; terminating it"
+  kill -KILL "$pid" 2>/dev/null || true
+  rm -f "$PID_FILE"
+}
+
+start_glm() {
+  if ! glm_model_complete; then
+    warn "Skipping GLM: the local 418 GB model download is incomplete"
+    stop_glm
+    return
+  fi
+  if glm_healthy; then
+    info "Dedicated GLM API is already healthy on port $GLM_PORT"
+    return
+  fi
+  if lsof -nP -iTCP:"$GLM_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    die "Port $GLM_PORT is occupied by another process"
+  fi
+  prepare_glm_cache
+  : > "$GLM_LOG"
+  rm -f "$GLM_PID_FILE"
+  info "Starting the lazy-loading GLM server (log: $GLM_LOG)"
+  HF_HUB_CACHE="$GLM_CACHE_DIR" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    "$GLM_VENV_DIR/bin/python" "$ROOT_DIR/bin/daemonize.py" "$GLM_PID_FILE" "$GLM_LOG" \
+    "$GLM_VENV_DIR/bin/mlx_lm.server" --host 127.0.0.1 --port "$GLM_PORT" \
+    --max-tokens 4096 --prompt-cache-size 1
+  for _ in {1..60}; do
+    glm_healthy && { info "Dedicated GLM API is ready"; return; }
+    if [[ -f "$GLM_PID_FILE" ]] && ! glm_pid_is_ours; then
+      tail -40 "$GLM_LOG" >&2 || true
+      die "GLM server exited during startup"
+    fi
+    sleep 2
+  done
+  tail -40 "$GLM_LOG" >&2 || true
+  die "GLM API did not become ready within 120 seconds"
+}
+
+stop_glm() {
+  if ! glm_pid_is_ours; then
+    rm -f "$GLM_PID_FILE"
+    info "No managed GLM server is running"
+    return
+  fi
+  local pid
+  pid="$(cat "$GLM_PID_FILE")"
+  info "Stopping GLM server (PID $pid)"
+  kill "$pid"
+  for _ in {1..20}; do
+    kill -0 "$pid" 2>/dev/null || { rm -f "$GLM_PID_FILE"; return; }
+    sleep 0.25
+  done
+  warn "GLM server did not stop gracefully; terminating it"
+  kill -KILL "$pid" 2>/dev/null || true
+  rm -f "$GLM_PID_FILE"
+}
+
+check_legacy_container() {
+  local conflicts
+  conflicts="$(docker ps --filter "volume=$OPEN_WEBUI_VOLUME" --format '{{.Names}}' | grep -v '^mlx-open-webui$' || true)"
+  [[ -z "$conflicts" ]] || die "Another running container uses $OPEN_WEBUI_VOLUME: $conflicts. Stop it before launching this stack."
+}
+
+start_webui() {
+  ensure_docker
+  check_legacy_container
+  docker volume inspect "$OPEN_WEBUI_VOLUME" >/dev/null 2>&1 || {
+    info "Creating persistent Docker volume: $OPEN_WEBUI_VOLUME"
+    docker volume create "$OPEN_WEBUI_VOLUME" >/dev/null
+  }
+  OPENAI_API_BASE_URLS="http://host.docker.internal:$MLX_PORT/v1"
+  OPENAI_API_KEYS="$MLX_API_KEY"
+  if glm_healthy; then
+    OPENAI_API_BASE_URLS="$OPENAI_API_BASE_URLS;http://host.docker.internal:$GLM_PORT/v1"
+    OPENAI_API_KEYS="$OPENAI_API_KEYS;local-glm"
+  fi
+  export OPENAI_API_BASE_URLS OPENAI_API_KEYS
+  info "Starting Open WebUI"
+  docker compose --project-directory "$ROOT_DIR" --env-file "$ENV_FILE" up -d --wait
+}
+
+setup() {
+  check_platform
+  write_env
+  load_env
+  check_models
+  install_mlx
+  install_glm
+  prepare_glm_cache
+  render_config
+  info "Setup complete"
+}
+
+start() {
+  check_platform
+  load_env
+  check_models
+  [[ -x "$VENV_DIR/bin/mlx_textgen" ]] || install_mlx
+  [[ -x "$GLM_VENV_DIR/bin/mlx_lm.server" ]] || install_glm
+  start_mlx
+  start_glm
+  ensure_ollama
+  if ! start_webui; then
+    warn "Open WebUI failed to start; stopping the native model servers"
+    stop_glm
+    stop_mlx
+    return 1
+  fi
+  info "Ready: http://localhost:$WEBUI_PORT"
+  if [[ "${1:-}" == --open ]]; then
+    open "http://localhost:$WEBUI_PORT"
+  fi
+}
+
+stop() {
+  load_env
+  if docker_ready; then
+    docker compose --project-directory "$ROOT_DIR" --env-file "$ENV_FILE" stop
+  else
+    warn "Docker is not running; skipping Open WebUI stop"
+  fi
+  stop_glm
+  stop_mlx
+}
+
+status() {
+  load_env
+  if mlx_healthy; then
+    info "MLX API: healthy (http://127.0.0.1:$MLX_PORT)"
+    curl --silent --fail -H "Authorization: Bearer $MLX_API_KEY" \
+      "http://127.0.0.1:$MLX_PORT/v1/models" | "$VENV_DIR/bin/python" -c \
+      'import json,sys; print("Models: " + ", ".join(item["id"] for item in json.load(sys.stdin)["data"]))'
+  else
+    warn "MLX API: unavailable"
+  fi
+  if glm_healthy; then
+    info "GLM API: healthy (lazy-loaded on first request)"
+  elif ! glm_model_complete; then
+    warn "GLM API: disabled (model download incomplete)"
+  else
+    warn "GLM API: unavailable"
+  fi
+  if ollama_healthy; then
+    info "Ollama API: healthy (local Qwen models enabled)"
+  else
+    warn "Ollama API: unavailable"
+  fi
+  if docker_ready; then
+    docker compose --project-directory "$ROOT_DIR" --env-file "$ENV_FILE" ps
+  else
+    warn "Docker: unavailable"
+  fi
+}
+
+doctor() {
+  local failed=0
+  load_env
+  printf '%-24s %s\n' 'macOS arm64' "$(uname -s) $(uname -m)"
+  for command in docker uv curl openssl lsof; do
+    if command -v "$command" >/dev/null 2>&1; then
+      printf '%-24s %s\n' "$command" "OK ($(command -v "$command"))"
+    else
+      printf '%-24s %s\n' "$command" MISSING
+      failed=1
+    fi
+  done
+  if check_models >/dev/null 2>&1; then
+    printf '%-24s %s\n' models "OK ($MLX_MODELS_DIR)"
+  else
+    printf '%-24s %s\n' models MISSING
+    failed=1
+  fi
+  if [[ -x "$VENV_DIR/bin/mlx_textgen" ]]; then
+    printf '%-24s %s\n' mlx-textgen "$($VENV_DIR/bin/python -c 'from importlib.metadata import version; print(version("mlx-textgen"))' 2>/dev/null || echo broken)"
+  else
+    printf '%-24s %s\n' mlx-textgen 'not installed (run setup)'
+    failed=1
+  fi
+  if [[ -x "$GLM_VENV_DIR/bin/mlx_lm.server" ]]; then
+    printf '%-24s %s\n' glm-mlx-lm "$($GLM_VENV_DIR/bin/python -c 'from importlib.metadata import version; print(version("mlx-lm"))' 2>/dev/null || echo broken)"
+  else
+    printf '%-24s %s\n' glm-mlx-lm 'not installed (run setup)'
+    failed=1
+  fi
+  if glm_model_complete; then
+    printf '%-24s %s\n' 'GLM model' "complete ($GLM_MODEL_PATH)"
+  else
+    printf '%-24s %s\n' 'GLM model' 'incomplete (disabled safely; run download-glm)'
+  fi
+  if docker_ready; then
+    printf '%-24s %s\n' 'Docker daemon' OK
+    if docker volume inspect "$OPEN_WEBUI_VOLUME" >/dev/null 2>&1; then
+      printf '%-24s %s\n' 'WebUI data volume' "$OPEN_WEBUI_VOLUME"
+    else
+      printf '%-24s %s\n' 'WebUI data volume' 'not created yet'
+    fi
+  else
+    printf '%-24s %s\n' 'Docker daemon' 'not running'
+  fi
+  (( failed == 0 ))
+}
+
+backup() {
+  load_env
+  ensure_docker
+  local backup_dir stamp archive was_running=false
+  backup_dir="$ROOT_DIR/backups"
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  archive="open-webui-$stamp.tar.gz"
+  mkdir -p "$backup_dir"
+  docker volume inspect "$OPEN_WEBUI_VOLUME" >/dev/null 2>&1 || die "Volume does not exist: $OPEN_WEBUI_VOLUME"
+  [[ "$(docker inspect --format '{{.State.Running}}' mlx-open-webui 2>/dev/null || true)" == true ]] && was_running=true
+  if [[ "$was_running" == true ]]; then
+    info "Creating consistent backup; briefly stopping Open WebUI"
+    docker compose --project-directory "$ROOT_DIR" --env-file "$ENV_FILE" stop open-webui >/dev/null
+  else
+    info "Creating backup from the stopped Open WebUI volume"
+  fi
+  docker run --rm \
+    --volume "$OPEN_WEBUI_VOLUME:/source:ro" \
+    --volume "$backup_dir:/backup" \
+    alpine:3.20 tar -C /source -czf "/backup/$archive" .
+  if [[ "$was_running" == true ]]; then
+    docker compose --project-directory "$ROOT_DIR" --env-file "$ENV_FILE" up -d --wait
+  fi
+  info "Backup created: $backup_dir/$archive"
+}
+
+download_glm() {
+  check_platform
+  load_env
+  [[ -x "$GLM_VENV_DIR/bin/hf" ]] || install_glm
+  local commit cache_root
+  commit="${GLM_MODEL_PATH##*/}"
+  cache_root="$(dirname "$(dirname "$(dirname "$GLM_MODEL_PATH")")")"
+  info "Resuming the 418 GB GLM download in $cache_root"
+  info "The current cache has 57 of 91 weight shards; roughly 150 GB may remain"
+  "$GLM_VENV_DIR/bin/hf" download mlx-community/GLM-5.2-4bit \
+    --revision "$commit" --cache-dir "$cache_root"
+  glm_model_complete || die "The GLM download returned but the snapshot is still incomplete"
+  prepare_glm_cache
+  info "GLM download is complete; run ./bin/stack restart"
+}
+
+logs() {
+  load_env
+  mkdir -p "$STATE_DIR"
+  touch "$MLX_LOG"
+  touch "$GLM_LOG"
+  if docker_ready; then
+    docker compose --project-directory "$ROOT_DIR" --env-file "$ENV_FILE" logs --tail=100 open-webui
+  fi
+  printf '\n==> MLX log: %s\n' "$MLX_LOG"
+  tail -100 "$MLX_LOG"
+  printf '\n==> GLM log: %s\n' "$GLM_LOG"
+  tail -100 "$GLM_LOG"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: ./bin/stack COMMAND
+
+Commands:
+  setup       Create secrets and install the pinned model environments
+  start       Start MLX, GLM, Ollama, and Open WebUI
+  open        Start everything and open the browser
+  stop        Stop both services without deleting data
+  restart     Restart both services
+  status      Show service health
+  logs        Show recent Open WebUI, MLX, and GLM logs
+  doctor      Check prerequisites, models, runtime, and Docker
+  backup      Back up the persistent Open WebUI volume
+  download-glm Resume the incomplete 418 GB GLM model download
+EOF
+}
+
+case "${1:-}" in
+  setup) setup ;;
+  start) start ;;
+  open) start --open ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  status) status ;;
+  logs) logs ;;
+  doctor) doctor ;;
+  backup) backup ;;
+  download-glm) download_glm ;;
+  *) usage; [[ -z "${1:-}" ]] || exit 2 ;;
+esac

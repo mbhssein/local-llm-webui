@@ -1,0 +1,22 @@
+model_configs:
+  - model_id_or_path: __MODELS_DIR__/DeepSeek-V3.1-Terminus-4bit
+    model_name: DeepSeek-V3
+    enable_cache: true
+    preprocess_batch_size: 512
+  - model_id_or_path: __MODELS_DIR__/gpt-oss
+    model_name: gpt-oss
+    enable_cache: true
+    preprocess_batch_size: 512
+  - model_id_or_path: __MODELS_DIR__/Mistral-7B-Instruct-v0.3-4bit
+    model_name: mistral
+    enable_cache: true
+    preprocess_batch_size: 512
+host: 0.0.0.0
+port: __MLX_PORT__
+api_keys:
+  - __MLX_API_KEY__
+min_tokens: 20
+max_reprocess_tokens: 250
+replace_threshold: 0.95
+max_capacity: 50
+use_reasoning_content: false
